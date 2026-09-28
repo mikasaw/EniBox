@@ -10,6 +10,17 @@
 
 static VFS_CONTEXT g_vfs_ctx = {0};
 
+/* 字符串池槽位校验：name_offset 必须落在池内且该位置字符串在池结束前
+ * 有 NUL 终止，否则后续 strlen/strcmp 会越池读。 */
+static BOOL VFS_PoolStringValid(const char* pool, uint64_t pool_size, uint32_t name_offset) {
+    if ((uint64_t)name_offset >= pool_size) return FALSE;
+    uint64_t remaining = pool_size - name_offset;
+    for (uint64_t i = 0; i < remaining; i++) {
+        if (pool[name_offset + i] == '\0') return TRUE;
+    }
+    return FALSE;
+}
+
 int32_t VFS_Initialize(uint8_t* section_base, uint32_t section_size) {
     if (!section_base || section_size < sizeof(VFS_HEADER)) return VFS_ERR_INVALID_PARAM;
     VFS_HEADER* header = (VFS_HEADER*)section_base;
@@ -22,16 +33,40 @@ int32_t VFS_Initialize(uint8_t* section_base, uint32_t section_size) {
     uint32_t computed = CRC32_ComputeZeroed(section_base, section_size, (uint32_t)offsetof(VFS_HEADER, checksum), sizeof(uint32_t));
     if (computed != header->checksum) return VFS_ERR_CHECKSUM;
 
+    /* CRC 只证明完整性（可被重算伪造），不证明字段值可信：派生任何指针
+     * 前必须把全部区间对照 section_size 断言，否则损坏/恶意产物可把
+     * dirs/files/data_region 指到节外（越界读/信息泄露）。blob 布局：
+     * [header][元数据(目录+文件+字符串池)][data]['EREG' 注册表区]。 */
+    uint8_t* meta_base = section_base + header->metadata_offset;
+    VFS_DIR_ENTRY* dirs = (VFS_DIR_ENTRY*)(meta_base + sizeof(VFS_HEADER));
+    VFS_FILE_ENTRY* files = (VFS_FILE_ENTRY*)(meta_base + sizeof(VFS_HEADER) + (uint64_t)header->dir_count * sizeof(VFS_DIR_ENTRY));
+    const char* pool = (const char*)(meta_base + sizeof(VFS_HEADER) + (uint64_t)header->dir_count * sizeof(VFS_DIR_ENTRY) + (uint64_t)header->file_count * sizeof(VFS_FILE_ENTRY));
+    uint64_t meta_end = (uint64_t)header->metadata_offset + sizeof(VFS_HEADER)
+        + (uint64_t)header->dir_count * sizeof(VFS_DIR_ENTRY)
+        + (uint64_t)header->file_count * sizeof(VFS_FILE_ENTRY);
+    if (meta_end > header->data_offset
+        || (uint64_t)header->data_offset + header->data_size > section_size
+        || (uint64_t)header->registry_offset + header->registry_size > section_size) {
+        return VFS_ERR_INVALID_PARAM;
+    }
+    uint64_t pool_size = (uint64_t)header->data_offset - meta_end;
+    for (uint32_t i = 0; i < header->dir_count; i++) {
+        if (!VFS_PoolStringValid(pool, pool_size, dirs[i].name_offset)) return VFS_ERR_INVALID_PARAM;
+    }
+    for (uint32_t i = 0; i < header->file_count; i++) {
+        if (!VFS_PoolStringValid(pool, pool_size, files[i].name_offset)) return VFS_ERR_INVALID_PARAM;
+        if ((uint64_t)files[i].data_offset + files[i].data_size > header->data_size) return VFS_ERR_INVALID_PARAM;
+    }
+
     g_vfs_ctx.header = header;
     g_vfs_ctx.data_region = section_base + header->data_offset;
-    uint8_t* meta_base = section_base + header->metadata_offset;
-    g_vfs_ctx.dirs = (VFS_DIR_ENTRY*)(meta_base + sizeof(VFS_HEADER));
-    g_vfs_ctx.files = (VFS_FILE_ENTRY*)(meta_base + sizeof(VFS_HEADER) + header->dir_count * sizeof(VFS_DIR_ENTRY));
-    g_vfs_ctx.string_pool = (const char*)(meta_base + sizeof(VFS_HEADER) + header->dir_count * sizeof(VFS_DIR_ENTRY) + header->file_count * sizeof(VFS_FILE_ENTRY));
+    g_vfs_ctx.dirs = dirs;
+    g_vfs_ctx.files = files;
+    g_vfs_ctx.string_pool = pool;
 
     InitializeCriticalSection(&g_vfs_ctx.lock);
     int32_t result = VFS_HashTableBuild(&g_vfs_ctx);
-    if (result != 0) { DeleteCriticalSection(&g_vfs_ctx.lock); return VFS_ERR_HASHTABLE_INIT; }
+    if (result != 0) { VFS_HashTableFree(&g_vfs_ctx); DeleteCriticalSection(&g_vfs_ctx.lock); return VFS_ERR_HASHTABLE_INIT; }
     result = VFS_HandleTableInit();
     if (result != 0) { VFS_HashTableFree(&g_vfs_ctx); DeleteCriticalSection(&g_vfs_ctx.lock); return VFS_ERR_HANDLE_INIT; }
     g_vfs_ctx.initialized = TRUE;
@@ -68,6 +103,7 @@ int32_t VFS_ReadFile(VFS_FILE_HANDLE* handle, void* buffer, uint32_t bytes_to_re
     if (!handle || !buffer || !bytes_read) return VFS_ERR_INVALID_PARAM;
     VFS_CONTEXT* ctx = VFS_GetContext();
     if (!ctx) return VFS_ERR_NULL_CONTEXT;
+    if (handle->file_index >= ctx->header->file_count) return VFS_ERR_INVALID_PARAM;
     VFS_FILE_ENTRY* file = &ctx->files[handle->file_index];
     if (file->is_compressed && !handle->decompressed) {
         int32_t result = VFS_DecompressFile(handle);
@@ -100,6 +136,7 @@ int32_t VFS_DecompressFile(VFS_FILE_HANDLE* handle) {
     if (!handle) return VFS_ERR_INVALID_PARAM;
     VFS_CONTEXT* ctx = VFS_GetContext();
     if (!ctx) return VFS_ERR_NULL_CONTEXT;
+    if (handle->file_index >= ctx->header->file_count) return VFS_ERR_INVALID_PARAM;
     VFS_FILE_ENTRY* file = &ctx->files[handle->file_index];
     if (!file->is_compressed) return LOADER_OK;
     if (handle->decompressed) return LOADER_OK;
@@ -109,6 +146,9 @@ int32_t VFS_DecompressFile(VFS_FILE_HANDLE* handle) {
     uint32_t output_size = file->original_size;
     int32_t result = LzmaDec_Decompress(ctx->data_region + file->data_offset, file->data_size, handle->decompressed, &output_size);
     if (result != 0) { VirtualFree(handle->decompressed, 0, MEM_RELEASE); handle->decompressed = NULL; handle->decompressed_size = 0; return VFS_ERR_DECOMPRESS; }
+    /* 采用解码器写回的实际输出长度：损坏产物的声明尺寸可能与实际
+     * 解出字节数不符，沿用 original_size 会把尾部零页当文件内容返回。 */
+    handle->decompressed_size = output_size;
     return LOADER_OK;
 }
 
