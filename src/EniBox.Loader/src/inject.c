@@ -11,6 +11,35 @@ typedef LONG (NTAPI *NtCreateThreadEx_t)(
     ULONG CreateFlags, SIZE_T ZeroBits, SIZE_T StackSize,
     SIZE_T MaximumStackSize, PVOID AttributeList);
 
+/* 远线程等待与收尾的统一语义（CreateRemoteThread / NtCreateThreadEx 共用）：
+ *  - 线程在超时内结束：取 exit code（= LoadLibraryW 返回值），NULL 视为
+ *    注入失败返回错误码，让调用方诊断记 FAIL；
+ *  - 超时未结束（目标重载/被调试暂停）：远端路径缓冲不能回收——远线程
+ *    随后仍会读它，VirtualFreeEx 等于在对端制造 use-after-free。泄漏一页
+ *    换子进程稳定，保守按成功返回（线程仍在运行，注入大概率最终完成），
+ *    调用方无法安全重试，重试反而更危险。 */
+static int32_t InjectFinishRemoteThread(HANDLE hProcess, HANDLE hThread, LPVOID remote_path) {
+    DWORD wait = WaitForSingleObject(hThread, 5000);
+    DWORD exit_code = 0;
+    BOOL got_exit = (wait == WAIT_OBJECT_0) ? GetExitCodeThread(hThread, &exit_code) : FALSE;
+    CloseHandle(hThread);
+
+    if (wait != WAIT_OBJECT_0) {
+        OutputDebugStringW(L"[EniBox] inject: remote thread still running, remote buffer kept");
+        return 0;
+    }
+
+    VirtualFreeEx(hProcess, remote_path, 0, MEM_RELEASE);
+
+    if (!got_exit || exit_code == 0) {
+        /* LoadLibraryW returned NULL in the target (missing dependency,
+         * blocked by policy...) - the injection did not actually happen. */
+        OutputDebugStringW(L"[EniBox] inject: LoadLibraryW returned NULL in target");
+        return INJECT_ERR_THREAD_FAIL;
+    }
+    return 0;
+}
+
 static int32_t InjectVia_CreateRemoteThread(HANDLE hProcess, const wchar_t* dll_path) {
     size_t path_size = (wcslen(dll_path) + 1) * sizeof(wchar_t);
     LPVOID remote_path = VirtualAllocEx(hProcess, NULL, path_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -25,10 +54,7 @@ static int32_t InjectVia_CreateRemoteThread(HANDLE hProcess, const wchar_t* dll_
     if (!pLoadLib) { VirtualFreeEx(hProcess, remote_path, 0, MEM_RELEASE); return INJECT_ERR_NO_FUNC; }
     HANDLE hThread = CreateRemoteThread(hProcess, NULL, 0, (LPTHREAD_START_ROUTINE)pLoadLib, remote_path, 0, NULL);
     if (!hThread) { VirtualFreeEx(hProcess, remote_path, 0, MEM_RELEASE); return INJECT_ERR_THREAD_FAIL; }
-    WaitForSingleObject(hThread, 5000);
-    CloseHandle(hThread);
-    VirtualFreeEx(hProcess, remote_path, 0, MEM_RELEASE);
-    return 0;
+    return InjectFinishRemoteThread(hProcess, hThread, remote_path);
 }
 
 static int32_t InjectVia_QueueUserAPC(HANDLE hProcess, const wchar_t* dll_path) {
@@ -50,6 +76,11 @@ static int32_t InjectVia_QueueUserAPC(HANDLE hProcess, const wchar_t* dll_path) 
         return INJECT_ERR_APC_FAIL;
     }
 
+    /* NOTE: hProcess is a process handle, QueueUserAPC needs a thread
+     * handle - this call effectively always fails here and we fall back
+     * to NtCreateThreadEx in Inject_LoadDllEx. Keep for interface parity.
+     * The remote buffer is intentionally NOT freed on success: the APC
+     * may fire arbitrarily later, freeing it would race the APC body. */
     OutputDebugStringW(L"[EniBox] InjectVia_QueueUserAPC: queued successfully");
     return 0;
 }
@@ -82,12 +113,10 @@ static int32_t InjectVia_NtCreateThreadEx(HANDLE hProcess, const wchar_t* dll_pa
         return INJECT_ERR_NTCREATE_FAIL;
     }
 
-    WaitForSingleObject(hThread, 5000);
-    CloseHandle(hThread);
-    VirtualFreeEx(hProcess, remote_path, 0, MEM_RELEASE);
+    int32_t result = InjectFinishRemoteThread(hProcess, hThread, remote_path);
 
-    OutputDebugStringW(L"[EniBox] InjectVia_NtCreateThreadEx: created thread successfully");
-    return 0;
+    OutputDebugStringW(L"[EniBox] InjectVia_NtCreateThreadEx: created thread");
+    return result;
 }
 
 InjectMethod Inject_DetectBestMethod(HANDLE hProcess) {
