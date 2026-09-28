@@ -1,6 +1,6 @@
 /*
- * FindFile Hooks - FindFirstFileA/W, FindNextFileA/W
- * 
+ * FindFile Hooks - FindFirstFileA/W, FindNextFileA/W, FindClose
+ *
  * These hooks enable directory enumeration within the virtual file system.
  * When an application calls FindFirstFile/FindNextFile on a virtual directory,
  * we enumerate the matching files from the VFS instead of the real filesystem.
@@ -19,11 +19,13 @@ typedef HANDLE (WINAPI *FindFirstFileW_t)(LPCWSTR, LPWIN32_FIND_DATAW);
 typedef HANDLE (WINAPI *FindFirstFileA_t)(LPCSTR, LPWIN32_FIND_DATAA);
 typedef BOOL   (WINAPI *FindNextFileW_t)(HANDLE, LPWIN32_FIND_DATAW);
 typedef BOOL   (WINAPI *FindNextFileA_t)(HANDLE, LPWIN32_FIND_DATAA);
+typedef BOOL   (WINAPI *FindClose_t)(HANDLE);
 
 static FindFirstFileW_t g_orig_FindFirstFileW = NULL;
 static FindFirstFileA_t g_orig_FindFirstFileA = NULL;
 static FindNextFileW_t  g_orig_FindNextFileW  = NULL;
 static FindNextFileA_t  g_orig_FindNextFileA  = NULL;
+static FindClose_t      g_orig_FindClose      = NULL;
 
 /* ---- Virtual find handle management ---- */
 
@@ -103,9 +105,15 @@ static BOOL IsVirtualDirectory(const char* path) {
         }
         VFS_NormalizePath(fullPath, 260);
 
-        /* Check if this file is in the target directory */
-        if (strncmp(fullPath, dirPath, strlen(dirPath)) == 0)
-            return TRUE;
+        /* Check if this file is in the target directory. The character
+         * after the matched prefix must be a path separator (or end of
+         * string) - a bare strncmp would let dir "data" claim files under
+         * "database", hijacking a real directory's enumeration. */
+        if (strncmp(fullPath, dirPath, strlen(dirPath)) == 0) {
+            char next = fullPath[strlen(dirPath)];
+            if (next == '\0' || next == '\\')
+                return TRUE;
+        }
     }
 
     return FALSE;
@@ -278,6 +286,18 @@ static BOOL WINAPI Hook_FindNextFileA(HANDLE hFindFile, LPWIN32_FIND_DATAA lpFin
     return g_orig_FindNextFileA(hFindFile, lpFindFileData);
 }
 
+/* FindClose: virtual find handles are our own slot-based values, the native
+ * API cannot free them. Without this hook every enumeration leaked one slot
+ * plus its matchIndices allocation; once MAX_FIND_HANDLES slots were gone,
+ * directory enumeration silently fell back to the real filesystem. */
+static BOOL WINAPI Hook_FindClose(HANDLE hFindFile) {
+    if (HookFind_GetHandle(hFindFile)) {
+        HookFind_FreeHandle(hFindFile);
+        return TRUE;
+    }
+    return g_orig_FindClose(hFindFile);
+}
+
 /* ---- Installation ---- */
 
 int32_t HookFind_Install(void) {
@@ -289,5 +309,7 @@ int32_t HookFind_Install(void) {
         return -3;
     if (MH_CreateHook(&FindNextFileA, &Hook_FindNextFileA, (void**)&g_orig_FindNextFileA) != MH_OK)
         return -4;
+    if (MH_CreateHook(&FindClose, &Hook_FindClose, (void**)&g_orig_FindClose) != MH_OK)
+        return -5;
     return 0;
 }
