@@ -136,24 +136,19 @@ int32_t PE_ModAddSection(PE_CONTEXT* ctx, const char* name,
      * bootstrap code the host placed at the section start, and make the
      * redirect possible on CFG-enabled images by clearing GUARD_CF.
      *
-     * The bootstrap loads EniBox.Loader.dll (sidecar) through LoadLibraryA
-     * resolved via the PEB, then jumps to the original entry point through
-     * the jmp stub written here; the Loader's DllMain patches that stub's
-     * VA placeholder (ImageBase + original ep) and initializes the VFS
-     * before the jump. Layout: stub at +208, VA at +214, ep at +280,
-     * section rva at +284 (see PackService.CombineSectionData). */
+     * The v2 bootstrap (Bootstrapper/bootstrap.asm) resolves everything
+     * itself: LoadLibraryA sidecar (with TEMP self-recovery), then jumps to
+     * ImageBase + ep_rva read from metadata. PeTool only writes the metadata
+     * fields here: placeholder +1024 (compat), ep rva +1032, section rva
+     * +1036 (see PackService.CombineSectionData / Bootstrapper README). */
     if (strncmp(name, ".enibox", 7) == 0) {
-        uint32_t stubOff = 208;
-        if (ctx->new_section_data && ctx->new_section_size >= 288) {
-            uint8_t* stub = ctx->new_section_data + stubOff;
-            stub[0] = 0xFF;
-            stub[1] = 0x25;
-            stub[2] = stub[3] = stub[4] = stub[5] = 0; /* jmp [rip+0] */
-            *(uint64_t*)(stub + 6) = (uint64_t)ctx->entry_point_rva; /* VA placeholder (RVA; patched by Loader) */
-            *(uint32_t*)(ctx->new_section_data + 280) = ctx->entry_point_rva;
-            *(uint32_t*)(ctx->new_section_data + 284) = new_section_rva;
-            /* Patch the bootstrap's final `jmp` target: exe base + (section rva + stub offset). */
-            *(uint32_t*)(ctx->new_section_data + 167) = new_section_rva + stubOff;
+        /* v2 布局：bootstrap（引导区 [0..1055]）自算入口——PeTool 只写
+         * ep/section RVA 元数据（1032/1036）与兼容 placeholder（1024），
+         * 不再写 jmp stub、也不再 patch 引导码内的跳转目标。 */
+        if (ctx->new_section_data && ctx->new_section_size >= 1056) {
+            *(uint64_t*)(ctx->new_section_data + 1024) = (uint64_t)ctx->entry_point_rva; /* 兼容 placeholder */
+            *(uint32_t*)(ctx->new_section_data + 1032) = ctx->entry_point_rva;
+            *(uint32_t*)(ctx->new_section_data + 1036) = new_section_rva;
             PE_ModSetEntryPoint(ctx, new_section_rva);
             /* CFG 加固镜像（MSVC 系统二进制等）：保持 GUARD_CF 并把新入口点
              * 登记进 GFIDS 表。旧做法清 0x4000 标志会让加载器跳过 CFG 位图
@@ -368,17 +363,15 @@ int32_t PE_ModMergeImports(PE_CONTEXT* ctx, const IMPORT_ENTRY* entries, uint32_
         return PE_ERR_SECTION_FULL;
 
     /* Decode the section layout to locate the trailing import area.
-     * New contract (PackService.CombineSectionData):
-     *   [0..287]     bootstrap + stub + VA + ep + section rva
-     *   [288..291]   vfs_total_size
-     *   [292..295]   loader_total_size
-     *   [296..]      VFS data + loader DLL bytes + (unused) import area */
-    uint32_t bootstrap_total = 288u; /* applies to both arch layouts' region */
+     * v2 contract (PackService.CombineSectionData / Bootstrapper README):
+     *   [0..1055]    bootstrap region (code + metadata, see offsets above)
+     *   [1056..]     VFS data + loader DLL bytes + (unused) import area */
+    uint32_t bootstrap_total = 1056u; /* v2 bootstrap region (see Bootstrapper README) */
     if (ctx->new_section_size < bootstrap_total + 8)
         return PE_ERR_IMPORT_MERGE;
 
-    uint32_t vfs_total_size = *(uint32_t*)(ctx->new_section_data + bootstrap_total);
-    uint32_t loader_total_size = *(uint32_t*)(ctx->new_section_data + bootstrap_total + 4);
+    uint32_t vfs_total_size = *(uint32_t*)(ctx->new_section_data + 1044);
+    uint32_t loader_total_size = *(uint32_t*)(ctx->new_section_data + 1048);
     /* Align the import area so the rebuilt descriptor table and its IAT
      * slots sit at naturally-aligned RVAs — the loader refuses to walk an
      * import directory whose RVA is misaligned. */

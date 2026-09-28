@@ -460,19 +460,13 @@ int test_LoaderIntegrityCrc32(void)
         return 1;
     }
 
-    /* section 布局 (与 PackService.CombineSectionData / loader_main.c 一致):
-     *   x64: [bootstrap:288][vfs_total_size:4][loader_total_size:4][VFS...][Loader...]
-     *   x86: [stub:6][VA_placeholder:4][original_ep_rva:4][section_rva:4][vfs_total_size:4][VFS...][Loader...]
+    /* section 布局 v2 (与 Bootstrapper/README.md / loader_main.c 一致):
+     *   [bootstrap 区 0..1055: 机器码 0..1023 | placeholder 1024 | ep 1032 |
+     *    sec 1036 | flags 1040 | vfs_total 1044 | loader_total 1048]
+     *   [1056..: VFS...][Loader...]
      */
-    BOOL is_64bit = (nt->FileHeader.Machine == 0x8664);
-    uint32_t vfs_size_offset, vfs_data_offset;
-    if (is_64bit) {
-        vfs_size_offset = 288u;                       /* vfs_total_size */
-        vfs_data_offset = 296u;                       /* VFS blob (metadata + data) */
-    } else {
-        vfs_size_offset = 6u + 4u + 4u;               /* 14 */
-        vfs_data_offset = vfs_size_offset + 4u;       /* 18 */
-    }
+    uint32_t vfs_size_offset = 1044u;                 /* vfs_total_size */
+    uint32_t vfs_data_offset = 1056u;                 /* VFS blob (metadata + data) */
     if (vfs_size_offset + 4u > section_size) {
         CHECK_FAIL(".enibox section too small (%lu bytes)", (unsigned long)section_size);
         return 1;
@@ -487,11 +481,7 @@ int test_LoaderIntegrityCrc32(void)
     }
     /* x64 布局在 vfs_total_size 之后紧存 loader_total_size：SizeOfRawData 会被
      * 文件对齐补零，用 section_size 反推 loader 大小会混入填充字节导致 CRC 不符。 */
-    uint32_t loader_size;
-    if (is_64bit)
-        loader_size = *(uint32_t*)(section_base + vfs_size_offset + 4);
-    else
-        loader_size = section_size - loader_offset;
+    uint32_t loader_size = *(uint32_t*)(section_base + vfs_size_offset + 4);
     if (loader_offset + loader_size > section_size) {
         CHECK_FAIL("Embedded Loader DLL exceeds section bounds (loader_offset=%lu loader_size=%lu section_size=%lu)",
                    (unsigned long)loader_offset, (unsigned long)loader_size, (unsigned long)section_size);

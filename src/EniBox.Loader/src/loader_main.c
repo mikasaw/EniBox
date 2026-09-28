@@ -12,7 +12,7 @@
 static uint8_t* g_vfs_base = NULL;
 static uint32_t g_vfs_size = 0;
 static BOOL g_initialized = FALSE;
-/* Packed config flags (bootstrap [272..275]); default = all enabled for
+/* Packed config flags (.enibox [1040..1043], v2); default = all enabled for
  * contexts without a packed section (e.g. standalone LoadLibrary). */
 static uint32_t g_config_flags = 0xFFFFFFFFu;
 static uint32_t g_original_entry_rva = 0;
@@ -327,13 +327,13 @@ static void Loader_TryInheritParentVfs(HMODULE hModule) {
         }
         if (!eni) break;
         const uint32_t ptr = eni->PointerToRawData;
-        if (ptr == 0 || (uint64_t)ptr + 296 > size) break;
-        const uint32_t vfs_total = *(const uint32_t*)(base + ptr + 288);
+        if (ptr == 0 || (uint64_t)ptr + 1056 > size) break;
+        const uint32_t vfs_total = *(const uint32_t*)(base + ptr + 1044);
         if (vfs_total == 0 || vfs_total > 0x10000000u) break; /* 256MB sanity cap */
-        if ((uint64_t)ptr + 296 + vfs_total > size) break;
+        if ((uint64_t)ptr + 1056 + vfs_total > size) break;
         uint8_t* copy = (uint8_t*)VirtualAlloc(NULL, vfs_total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!copy) break;
-        memcpy(copy, base + ptr + 296, vfs_total);
+        memcpy(copy, base + ptr + 1056, vfs_total);
         if (Loader_Initialize(copy, vfs_total) != 0) {
             VirtualFree(copy, 0, MEM_RELEASE);
             VfsInherit_Diag("preload_init_failed");
@@ -395,28 +395,25 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
                 }
             }
 
-            /* Bootstrap region layout (see PackService.CombineSectionData):
-             *   +208  jmp [rip+0] stub; VA placeholder at +214
-             *   +280  original_ep_rva, +284 section_rva
-             *   +288  vfs_total_size, +292 loader_total_size
-             *   +296  VFS data, loader DLL bytes */
-            uint32_t stub_code_size, va_placeholder_offset, metadata_offset, vfs_data_offset;
+            /* Bootstrap region layout v2 (see Bootstrapper/README.md):
+             *   [0..1023]    bootstrap machine code (self-sufficient: it jumps
+             *                to ImageBase + ep_rva by itself — no runtime
+             *                placeholder patching from DllMain anymore)
+             *   +1032 original_ep_rva, +1036 section_rva
+             *   +1040 config flags, +1044 vfs_total_size, +1048 loader_total_size
+             *   +1056 VFS data, loader DLL bytes */
+            uint32_t metadata_offset, vfs_data_offset;
             if (is_64bit) {
-                stub_code_size = 14;
-                va_placeholder_offset = 214;
-                metadata_offset = 280;
+                metadata_offset = 1032;
             } else {
                 /* x86 images are not produced by the current packer. */
-                stub_code_size = 6;
-                va_placeholder_offset = 1;
-                metadata_offset = 6;
+                metadata_offset = 1032;
             }
-            vfs_data_offset = metadata_offset + 16; /* ep(4) + sec(4) + vfs(4) + loader(4) */
-            if (is_64bit) vfs_data_offset = 296;    /* bootstrap(288) + vfs_total(4) + loader_total(4) */
+            vfs_data_offset = 1056;  /* v2 bootstrap region end (16-aligned) */
 
-            /* Read config flags (written by PackService at [272..275]) */
-            if (section_size >= 276) {
-                g_config_flags = *(uint32_t*)(section_base + 272);
+            /* Read config flags (written by PackService at [1040..1043]) */
+            if (section_size >= 1044) {
+                g_config_flags = *(uint32_t*)(section_base + 1040);
                 HookProcess_SetConfigFlags(g_config_flags);
             }
 
@@ -424,27 +421,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             if (section_size >= vfs_data_offset) {
                 uint32_t original_ep_rva = *(uint32_t*)(section_base + metadata_offset);
                 uint32_t section_rva = *(uint32_t*)(section_base + metadata_offset + 4);
-                /* vfs/loader sizes live after the 296-byte bootstrap region */
-                uint32_t vfs_total_size = *(uint32_t*)(section_base + 288);
-                uint32_t loader_total_size = *(uint32_t*)(section_base + 292);
+                /* vfs/loader sizes live inside the bootstrap region header */
+                uint32_t vfs_total_size = *(uint32_t*)(section_base + 1044);
+                uint32_t loader_total_size = *(uint32_t*)(section_base + 1048);
                 g_original_entry_rva = original_ep_rva;
-
-                /* Compute ImageBase: section_base = ImageBase + section_rva */
-                uintptr_t image_base = (uintptr_t)section_base - section_rva;
-                uintptr_t original_ep_va = image_base + original_ep_rva;
-
-                /* Patch the VA placeholder in the stub */
-                if (is_64bit) {
-                    /* x64: write 8-byte absolute VA at offset 14 */
-                    if (section_size >= va_placeholder_offset + 8) {
-                        *(uint64_t*)(section_base + va_placeholder_offset) = (uint64_t)original_ep_va;
-                    }
-                } else {
-                    /* x86: write 4-byte absolute VA at offset 1 (inside push imm32) */
-                    if (section_size >= va_placeholder_offset + 4) {
-                        *(uint32_t*)(section_base + va_placeholder_offset) = (uint32_t)original_ep_va;
-                    }
-                }
+                (void)section_rva; /* v2: bootstrap self-computes the EP; kept for diagnostics */
 
                 /* Initialize VFS + hooks */
                 uint32_t vfs_end_offset = vfs_data_offset + vfs_total_size;
