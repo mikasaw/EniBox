@@ -62,6 +62,28 @@ int32_t PE_ModAddSection(PE_CONTEXT* ctx, const char* name,
     if (nt->FileHeader.NumberOfSections == 0)
         return PE_ERR_INVALID_PE;
 
+    /* 头部空闲空间校验：新节表条目必须完整落在首节原始数据之前且不越
+     * SizeOfHeaders——头部紧凑的 PE 盲写会覆盖首节数据或产生加载器
+     * 映射不到的条目（校验失败即返回,不产生任何分配副作用）。
+     * 注意统一在「文件偏移」域比较：section_table 是缓冲内指针,直接
+     * 取其虚拟地址与文件偏移量比较恒为假。 */
+    {
+        uint32_t sect_off = (uint32_t)((uint8_t*)sections - (uint8_t*)ctx->file_buffer);
+        uint32_t sec_table_end = sect_off
+            + (nt->FileHeader.NumberOfSections + 1) * sizeof(IMAGE_SECTION_HEADER);
+        uint32_t first_raw = 0xFFFFFFFF;
+        for (uint32_t i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+            if (sections[i].PointerToRawData > 0
+                && sections[i].PointerToRawData < first_raw)
+                first_raw = sections[i].PointerToRawData;
+        }
+        if (first_raw == 0xFFFFFFFF)
+            first_raw = nt->OptionalHeader.SizeOfHeaders;
+        if (sec_table_end > nt->OptionalHeader.SizeOfHeaders
+            || sec_table_end > first_raw)
+            return PE_ERR_SECTION_FULL;
+    }
+
     uint32_t last_section_idx = nt->FileHeader.NumberOfSections - 1;
     IMAGE_SECTION_HEADER* last_section = &sections[last_section_idx];
 
@@ -216,7 +238,10 @@ static int32_t PE_ModGuardCFRegister(PE_CONTEXT* ctx, uint32_t new_ep_rva)
         goto legacy_clear;
 
     {
-        uint32_t entryExtra = (flags >> 28) & 0x7;
+        /* winnt.h 规范：stride 元数据占 (flags>>28) 的完整 4 位
+         * (IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK = 0xF0000000, 0-15 字节)。
+         * 旧代码掩 0x7 会把 8-15 字节元数据的表错算步进 → 条目错位。 */
+        uint32_t entryExtra = (flags >> 28) & 0xF;
         /* 条目 = 4 字节 RVA + extra 字节元数据（并非固定 8 字节——certutil
          * 实测 extra=0 时为纯 4 字节步进，误按 8 读会落到表外 ASCII） */
         uint32_t entrySize = 4 + entryExtra;
