@@ -44,7 +44,13 @@ namespace EniBox.Tests
             }
             finally
             {
-                try { Directory.Delete(Path.GetDirectoryName(Path.GetDirectoryName(tempFile))!, true); } catch { }
+                /* 原实现套了两层 GetDirectoryName：tempFile 在 tempDir 根（无
+                 * subDir）时两层就是 %TEMP% 本身——Directory.Delete(recursive)
+                 * 会扫荡整个 %TEMP%，并行 E2E 测试的产物目录/sidecar/diag
+                 * 日志被误删（进程启动窗口内 sidecar 被删 = stub 跳未 patch
+                 * 的 RVA → 0xC0000005，RUNBOOK 存量 E2E 崩溃的总根因）。
+                 * 只删自己创建的一层 tempDir。 */
+                try { Directory.Delete(Path.GetDirectoryName(tempFile)!, true); } catch { }
             }
         }
 
