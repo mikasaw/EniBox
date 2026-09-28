@@ -70,6 +70,65 @@ static void FreeMapHandle(HANDLE h) {
     }
 }
 
+/* ---- 私有可写视图登记表 ----
+ * MapViewOfFile 对虚拟文件的可写/COPY 请求必须给私有副本（共享 blob 与
+ * 解压缓存绝不能被写视图污染）。UnmapViewOfFile 是全局钩子、参数只是
+ * 基址指针——只有登记在册的地址才是我们发出的私有副本,其余地址一律
+ * 透传原生,绝不释放非登记指针。 */
+#define MAX_PRIVATE_VIEWS 64
+typedef struct {
+    void*  base;
+    SIZE_T size;
+} PRIVATE_VIEW;
+
+static PRIVATE_VIEW g_private_views[MAX_PRIVATE_VIEWS];
+static LONG g_private_view_count = 0;
+
+static void RegisterPrivateView(void* base, SIZE_T size) {
+    for (int i = 0; i < MAX_PRIVATE_VIEWS; i++) {
+        if (g_private_views[i].base == NULL) {
+            g_private_views[i].base = base;
+            g_private_views[i].size = size;
+            InterlockedIncrement(&g_private_view_count);
+            return;
+        }
+    }
+    /* 登记表满：视图仍可用,但 Unmap 时无法识别为私有副本（退化为泄漏
+     * 而非误释放,方向安全）。64 个并发可写虚拟视图已远超常规应用。 */
+}
+
+static BOOL UnregisterPrivateView(LPCVOID address) {
+    for (int i = 0; i < MAX_PRIVATE_VIEWS; i++) {
+        if (g_private_views[i].base == (void*)address) {
+            g_private_views[i].base = NULL;
+            g_private_views[i].size = 0;
+            InterlockedDecrement(&g_private_view_count);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* 只读共享视图地址判定：基址落在共享 blob 数据区或任一活跃虚拟句柄的
+ * 解压缓存区间内（这些视图本就没有对应 OS 映射对象,Unmap 报成功即可） */
+static BOOL IsVirtualViewAddress(LPCVOID lpBaseAddress) {
+    VFS_CONTEXT* ctx = VFS_GetContext();
+    if (ctx && ctx->header) {
+        if ((uintptr_t)lpBaseAddress >= (uintptr_t)ctx->data_region &&
+            (uintptr_t)lpBaseAddress < (uintptr_t)(ctx->data_region + ctx->header->data_size))
+            return TRUE;
+    }
+    VFS_FILE_HANDLE* vfh = VFS_FindFirstVirtualHandle();
+    while (vfh) {
+        if (vfh->decompressed &&
+            (uintptr_t)lpBaseAddress >= (uintptr_t)vfh->decompressed &&
+            (uintptr_t)lpBaseAddress < (uintptr_t)(vfh->decompressed + vfh->decompressed_size))
+            return TRUE;
+        vfh = VFS_NextVirtualHandle(vfh);
+    }
+    return FALSE;
+}
+
 /* ---- Hook implementations ---- */
 
 static HANDLE WINAPI Hook_CreateFileMappingW(
@@ -138,7 +197,22 @@ static LPVOID WINAPI Hook_MapViewOfFile(
         if (offset + size > mh->mapped_size)
             size = mh->mapped_size - offset;
 
-        /* Return pointer into the decompressed data buffer */
+        if (dwDesiredAccess & (FILE_MAP_WRITE | FILE_MAP_COPY)) {
+            /* Writable / copy-on-write view: hand out a registered private
+             * copy - writes must never reach the shared blob or another
+             * handle's decompressed cache. Only registered addresses are
+             * ever freed by Hook_UnmapViewOfFile. */
+            uint8_t* copy = (uint8_t*)VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!copy) {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return NULL;
+            }
+            memcpy(copy, mh->mapped_data + offset, size);
+            RegisterPrivateView(copy, size);
+            return (LPVOID)copy;
+        }
+
+        /* Read-only view: direct pointer into the decompressed data buffer */
         return (LPVOID)(mh->mapped_data + offset);
     }
 
@@ -147,25 +221,20 @@ static LPVOID WINAPI Hook_MapViewOfFile(
 }
 
 static BOOL WINAPI Hook_UnmapViewOfFile(LPCVOID lpBaseAddress) {
-    /* For virtual mappings, the data is part of the VFS handle's decompressed buffer.
-     * We don't need to do anything special for UnmapViewOfFile since the memory
-     * is managed by the VFS handle. Just return TRUE. */
-    for (uint32_t i = 0; i < MAX_MAPPING_HANDLES; i++) {
-        if (g_mapHandles[i].inUse) {
-            VFS_CONTEXT* ctx = VFS_GetContext();
-            if (ctx) {
-                VFS_FILE_HANDLE* vfh = VFS_HandleFromOsHandle(
-                    (HANDLE)(uintptr_t)(0xFFFF0000 + g_mapHandles[i].file_index));
-                if (vfh && vfh->decompressed) {
-                    if ((uintptr_t)lpBaseAddress >= (uintptr_t)vfh->decompressed &&
-                        (uintptr_t)lpBaseAddress < (uintptr_t)(vfh->decompressed + vfh->decompressed_size)) {
-                        return TRUE; /* Virtual mapping - no actual unmap needed */
-                    }
-                }
-            }
-        }
+    /* Only addresses we issued as private writable views belong to us and
+     * need an actual release. */
+    if (UnregisterPrivateView(lpBaseAddress)) {
+        VirtualFree((LPVOID)lpBaseAddress, 0, MEM_RELEASE);
+        return TRUE;
     }
 
+    /* Read-only shared views (blob / decompressed-cache bare pointers) have
+     * no OS mapping object behind them: report success without touching OS. */
+    if (IsVirtualViewAddress(lpBaseAddress))
+        return TRUE;
+
+    /* Anything else is a real OS view created by the application itself -
+     * pass it through untouched. */
     return g_orig_UnmapViewOfFile(lpBaseAddress);
 }
 
