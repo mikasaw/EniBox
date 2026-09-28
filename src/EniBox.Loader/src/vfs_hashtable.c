@@ -29,17 +29,37 @@ int32_t VFS_HashTableBuild(VFS_CONTEXT* ctx) {
 
         const char* file_name = ctx->string_pool + file->name_offset;
         char full_path[260] = {0};
+        /* components 只容纳 32 段（1 文件名 + 31 级目录）；父链还需防
+         * parent_index 成环（损坏/恶意产物可重算 CRC 绕过完整性检查），
+         * 无环父链步数必然不超过 dir_count，超限即环。 */
         char components[32][260];
         int comp_count = 0;
         strncpy_s(components[comp_count], 260, file_name, 259);
         comp_count++;
         uint32_t dir_idx = file->dir_index;
+        uint32_t steps = 0;
         while (dir_idx != VFS_INVALID_INDEX && dir_idx < ctx->header->dir_count) {
+            if (comp_count >= 32 || ++steps > ctx->header->dir_count) {
+                free(entry);
+                return VFS_ERR_INVALID_PARAM;
+            }
             VFS_DIR_ENTRY* dir = &ctx->dirs[dir_idx];
             const char* dir_name = ctx->string_pool + dir->name_offset;
             strncpy_s(components[comp_count], 260, dir_name, 259);
             comp_count++;
             dir_idx = dir->parent_index;
+        }
+        /* 拼接前预检总长（段长之和 + 分隔符 + NUL 必须落在 260 内）：
+         * strcat_s 空间不足时触发 CRT invalid parameter handler 直接终止
+         * 进程，合法的深路径产物即可命中，必须先拒后拼。 */
+        uint32_t total_len = 0;
+        for (int c = 0; c < comp_count; c++) {
+            total_len += (uint32_t)strlen(components[c]);
+            if (c > 0) total_len++; /* '\' 分隔符 */
+        }
+        if (total_len + 1 > 260) {
+            free(entry);
+            return VFS_ERR_INVALID_PARAM;
         }
         for (int c = comp_count - 1; c >= 0; c--) {
             if (c < comp_count - 1) strcat_s(full_path, 260, "\\");
