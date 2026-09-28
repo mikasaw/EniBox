@@ -236,7 +236,21 @@ static BOOL WINAPI Hook_CreateProcessW(
         modifiedFlags, lpEnvironment, lpCurrentDirectory,
         lpStartupInfo, lpProcessInformation);
 
-    if (result && lpProcessInformation) {
+    if (result && lpProcessInformation && lpProcessInformation->hProcess) {
+        /* Architecture gate: this Loader is an x64 build. Injecting into a
+         * mismatched child (e.g. WOW64 32-bit) hands it a LoadLibraryW
+         * address that is invalid in its address space - the remote thread
+         * would crash on entry. Skip injection, the child runs without VFS. */
+        if (!Inject_ArchitectureMatches(lpProcessInformation->hProcess, TRUE)) {
+            char d[128];
+            sprintf_s(d, sizeof(d), "inject W pid=%lu ARCH_MISMATCH_SKIP",
+                      lpProcessInformation->dwProcessId);
+            EniBox_DiagLine(d);
+            if (!(dwCreationFlags & CREATE_SUSPENDED))
+                ResumeThread(lpProcessInformation->hThread);
+            return result;
+        }
+
         /* The VfsLink must exist before the injected Loader's DllMain runs */
         BOOL linkOk = WriteVfsLinkFile();
         int32_t injectResult = -1;
@@ -249,7 +263,10 @@ static BOOL WINAPI Hook_CreateProcessW(
                       lpProcessInformation->dwProcessId, linkOk ? 1 : 0, injectResult);
             EniBox_DiagLine(d);
         }
-        ResumeThread(lpProcessInformation->hThread);
+        /* Resume only when the caller did not ask for a suspended child:
+         * caller-passed CREATE_SUSPENDED means IT owns the initial resume. */
+        if (!(dwCreationFlags & CREATE_SUSPENDED))
+            ResumeThread(lpProcessInformation->hThread);
     }
 
     return result;
@@ -305,7 +322,18 @@ static BOOL WINAPI Hook_CreateProcessA(
         modifiedFlags, lpEnvironment, lpCurrentDirectory,
         lpStartupInfo, lpProcessInformation);
 
-    if (result && lpProcessInformation) {
+    if (result && lpProcessInformation && lpProcessInformation->hProcess) {
+        /* Architecture gate: see Hook_CreateProcessW */
+        if (!Inject_ArchitectureMatches(lpProcessInformation->hProcess, TRUE)) {
+            char d[128];
+            sprintf_s(d, sizeof(d), "inject A pid=%lu ARCH_MISMATCH_SKIP",
+                      lpProcessInformation->dwProcessId);
+            EniBox_DiagLine(d);
+            if (!(dwCreationFlags & CREATE_SUSPENDED))
+                ResumeThread(lpProcessInformation->hThread);
+            return result;
+        }
+
         /* The VfsLink must exist before the injected Loader's DllMain runs */
         BOOL linkOk = WriteVfsLinkFile();
         int32_t injectResult = -1;
@@ -318,7 +346,10 @@ static BOOL WINAPI Hook_CreateProcessA(
                       lpProcessInformation->dwProcessId, linkOk ? 1 : 0, injectResult);
             EniBox_DiagLine(d);
         }
-        ResumeThread(lpProcessInformation->hThread);
+        /* Resume only when the caller did not ask for a suspended child:
+         * caller-passed CREATE_SUSPENDED means IT owns the initial resume. */
+        if (!(dwCreationFlags & CREATE_SUSPENDED))
+            ResumeThread(lpProcessInformation->hThread);
     }
 
     return result;
