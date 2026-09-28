@@ -900,8 +900,17 @@ static LONG WINAPI Hook_RegEnumValueA(HKEY hKey, DWORD dwIndex, LPSTR lpValueNam
         } else {
             VREG_VALUE* val = &key->values[dwIndex];
             if (lpValueName && lpcchValueName) {
-                strncpy_s(lpValueName, *lpcchValueName, val->name, _TRUNCATE);
-                *lpcchValueName = (DWORD)strlen(val->name);
+                /* 真实 API 语义：缓冲不足（含 *lpcch==0，此时 strncpy_s 的
+                 * size=0 会触发 CRT 终止）不写入、更新为所需长度并返回
+                 * ERROR_MORE_DATA；截断后返回 SUCCESS 是错的 */
+                size_t nameLen = strlen(val->name);
+                if ((size_t)*lpcchValueName <= nameLen) {
+                    *lpcchValueName = (DWORD)nameLen;
+                    LeaveCriticalSection(&g_vreg_lock);
+                    return ERROR_MORE_DATA;
+                }
+                strncpy_s(lpValueName, *lpcchValueName, val->name, nameLen);
+                *lpcchValueName = (DWORD)nameLen;
             }
             if (lpType) *lpType = val->type;
             if (lpcbData) {
