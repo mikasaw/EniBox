@@ -9,6 +9,7 @@
 #include "hook_ntapi.h"
 #include "vfs_runtime.h"
 #include "vfs_handle.h"
+#include "diag_file.h"
 #include "../deps/MinHook/include/MinHook.h"
 #include <windows.h>
 
@@ -146,6 +147,15 @@ static NTSTATUS_NT NTAPI Hook_NtCreateFile(
     ULONG EaLength)
 {
     if (ObjectAttributes) {
+        /* 已知限制：RootDirectory 非 NULL 的相对打开（NT 风格「先开目录句柄
+         * 再相对开文件」）不参与虚拟化，透传真实 NT API——重建绝对路径需
+         * NtQueryObject/路径表，当前不做。命中记诊断便于定位。 */
+        if (ObjectAttributes->RootDirectory != NULL) {
+            EniBox_DiagLine("nt: RootDirectory relative open passthrough");
+            return g_orig_NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes,
+                IoStatusBlock, AllocationSize, FileAttributes, ShareAccess,
+                CreateDisposition, CreateOptions, EaBuffer, EaLength);
+        }
         wchar_t win32Path[260];
         if (NtPathToWin32Path(ObjectAttributes, win32Path, 260)) {
             VFS_FILE_ENTRY* file = VFS_LookupFileW(win32Path);
@@ -182,6 +192,12 @@ static NTSTATUS_NT NTAPI Hook_NtOpenFile(
     ULONG OpenOptions)
 {
     if (ObjectAttributes) {
+        /* 已知限制（同 NtCreateFile）：RootDirectory 相对打开透传。 */
+        if (ObjectAttributes->RootDirectory != NULL) {
+            EniBox_DiagLine("nt: RootDirectory relative open passthrough");
+            return g_orig_NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes,
+                IoStatusBlock, ShareAccess, OpenOptions);
+        }
         wchar_t win32Path[260];
         if (NtPathToWin32Path(ObjectAttributes, win32Path, 260)) {
             VFS_FILE_ENTRY* file = VFS_LookupFileW(win32Path);
@@ -226,11 +242,13 @@ static NTSTATUS_NT NTAPI Hook_NtReadFile(
 
             uint32_t bytes_read = 0;
             int32_t result = VFS_ReadFile(handle, Buffer, Length, &bytes_read);
+            /* 读失败用 STATUS_UNEXPECTED_IO_ERROR：0xC0000004 实为
+             * STATUS_INFO_LENGTH_MISMATCH，与 IO 错误语义不符 */
             if (IoStatusBlock) {
-                IoStatusBlock->Status = (result == 0) ? 0 : 0xC0000004; /* STATUS_IO_DEVICE_ERROR */
+                IoStatusBlock->Status = (result == 0) ? 0 : 0xC00000E9; /* STATUS_UNEXPECTED_IO_ERROR */
                 IoStatusBlock->Information = bytes_read;
             }
-            return (result == 0) ? 0 : 0xC0000004;
+            return (result == 0) ? 0 : 0xC00000E9;
         }
     }
 

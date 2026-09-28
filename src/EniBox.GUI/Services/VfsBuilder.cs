@@ -305,6 +305,9 @@ namespace EniBox.GUI.Services
 
                 registryRegion = SerializeRegistryRegion(_registryValues);
 
+                // 元数据区起点：其首 52 字节为 VFS_HEADER 副本，dirs 紧随其后
+                // （与 RegistryOffset 的 blob 头基准不同，历史布局，勿混用）；
+                // Loader 侧 VFS_Initialize 按同一语义解析（见 vfs_types.h）。
                 header.MetadataOffset = (uint)headerPos;
                 header.MetadataSize = (uint)metadataStream.Length;
                 // The serialized blob is [metadata][data][registry?]; the Loader

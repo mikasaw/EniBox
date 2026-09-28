@@ -14,6 +14,9 @@ typedef struct _VFS_HEADER {
     uint32_t version;
     uint32_t file_count;
     uint32_t dir_count;
+    /* 语义：元数据区起点——其首 52 字节为 VFS_HEADER 副本，dirs 紧随其后
+     * （与 registry_offset 的 blob 头基准不同，历史布局，勿混用）。
+     * 两端（VfsBuilder 序列化 / Loader VFS_Initialize）行为一致。 */
     uint32_t metadata_offset;
     uint32_t metadata_size;
     uint32_t data_offset;
