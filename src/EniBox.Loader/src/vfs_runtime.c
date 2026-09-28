@@ -6,6 +6,7 @@
 #include "loader_errors.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 
 static VFS_CONTEXT g_vfs_ctx = {0};
 
@@ -15,11 +16,11 @@ int32_t VFS_Initialize(uint8_t* section_base, uint32_t section_size) {
     if (header->magic != VFS_MAGIC) return VFS_ERR_INVALID_MAGIC;
     if (header->version < VFS_VERSION) return VFS_ERR_VERSION;
 
-    uint32_t saved_checksum = header->checksum;
-    header->checksum = 0;
-    uint32_t computed = CRC32_Compute(section_base, section_size);
-    header->checksum = saved_checksum;
-    if (computed != saved_checksum) return VFS_ERR_CHECKSUM;
+    /* CRC 区间按 0x00 字节参与计算（与旧「清零再算」逐位等价，产物兼容
+     * 无需重封）：校验全程不再对 section 做任何写，多进程共享同一 blob
+     * 镜像时不存在写窗口。 */
+    uint32_t computed = CRC32_ComputeZeroed(section_base, section_size, (uint32_t)offsetof(VFS_HEADER, checksum), sizeof(uint32_t));
+    if (computed != header->checksum) return VFS_ERR_CHECKSUM;
 
     g_vfs_ctx.header = header;
     g_vfs_ctx.data_region = section_base + header->data_offset;
