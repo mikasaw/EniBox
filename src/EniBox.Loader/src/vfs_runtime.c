@@ -140,16 +140,33 @@ int32_t VFS_DecompressFile(VFS_FILE_HANDLE* handle) {
     VFS_FILE_ENTRY* file = &ctx->files[handle->file_index];
     if (!file->is_compressed) return LOADER_OK;
     if (handle->decompressed) return LOADER_OK;
-    handle->decompressed = (uint8_t*)VirtualAlloc(NULL, file->original_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!handle->decompressed) return VFS_ERR_NO_MEMORY;
-    handle->decompressed_size = file->original_size;
-    uint32_t output_size = file->original_size;
-    int32_t result = LzmaDec_Decompress(ctx->data_region + file->data_offset, file->data_size, handle->decompressed, &output_size);
-    if (result != 0) { VirtualFree(handle->decompressed, 0, MEM_RELEASE); handle->decompressed = NULL; handle->decompressed_size = 0; return VFS_ERR_DECOMPRESS; }
-    /* 采用解码器写回的实际输出长度：损坏产物的声明尺寸可能与实际
-     * 解出字节数不符，沿用 original_size 会把尾部零页当文件内容返回。 */
-    handle->decompressed_size = output_size;
-    return LOADER_OK;
+    /* 懒解压锁内 double-check：两线程同时首读同一句柄时,无锁会各自
+     * VirtualAlloc 再互相覆盖——前一块泄漏且 decompressed_size 与最终
+     * 指针失配。解压在锁内全局串行是一次性代价,缓存后不再进锁。 */
+    int32_t result = LOADER_OK;
+    EnterCriticalSection(&ctx->lock);
+    if (!handle->decompressed) {
+        handle->decompressed = (uint8_t*)VirtualAlloc(NULL, file->original_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!handle->decompressed) {
+            result = VFS_ERR_NO_MEMORY;
+        } else {
+            handle->decompressed_size = file->original_size;
+            uint32_t output_size = file->original_size;
+            int32_t dec = LzmaDec_Decompress(ctx->data_region + file->data_offset, file->data_size, handle->decompressed, &output_size);
+            if (dec != 0) {
+                VirtualFree(handle->decompressed, 0, MEM_RELEASE);
+                handle->decompressed = NULL;
+                handle->decompressed_size = 0;
+                result = VFS_ERR_DECOMPRESS;
+            } else {
+                /* 采用解码器写回的实际输出长度：损坏产物的声明尺寸可能与实际
+                 * 解出字节数不符，沿用 original_size 会把尾部零页当文件内容返回。 */
+                handle->decompressed_size = output_size;
+            }
+        }
+    }
+    LeaveCriticalSection(&ctx->lock);
+    return result;
 }
 
 void VFS_NormalizePath(char* path, uint32_t size) {
