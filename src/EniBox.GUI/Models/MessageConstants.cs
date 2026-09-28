@@ -21,5 +21,8 @@ namespace EniBox.GUI.Models
         public const string OperationCancelled = "Operation cancelled.";
         public const string PackErrorFormat = "Pack error ({0}): {1}";
         public const string UnexpectedError = "Unexpected error: ";
+        public const string VfsExceedsLimit = "Packed VFS exceeds the 4GB layout limit.";
+        public const string OutputEqualsSource = "Output path must differ from the source EXE path.";
+        public const string DependencyExceedsLimit = "Dependency exceeds the 4GB per-file limit: ";
     }
 }

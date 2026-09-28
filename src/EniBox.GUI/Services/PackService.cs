@@ -61,6 +61,14 @@ namespace EniBox.GUI.Services
 
                 var vfsResult = _vfsBuilder.Build();
 
+                // .enibox 布局的偏移/长度字段全部是 32 位：任何一段超界都会静默
+                // 回绕并产出指向错误数据的产物，必须在封包前显式拒绝。
+                ulong vfsTotal = (ulong)vfsResult.Metadata.Length
+                    + (ulong)vfsResult.DataRegion.Length
+                    + (ulong)vfsResult.RegistryRegion.Length;
+                if (vfsTotal > uint.MaxValue - 4096)
+                    return new PackResult { IsSuccess = false, ErrorMessage = MessageConstants.VfsExceedsLimit, ErrorCode = PackErrorCode.ValidationFailed };
+
                 cancellationToken.ThrowIfCancellationRequested();
 
                 ReportProgress(progressCallback, PackStage.Compressing, 0, config.Files.Count, "Compression complete.");
@@ -80,12 +88,18 @@ namespace EniBox.GUI.Services
 
                 var sectionData = CombineSectionData(vfsResult, loaderData, configFlags);
 
-                var peError = ApplyPeModifications(config.SourceExePath, config.OutputPath, sectionData);
+                // 失败安全写入：native 修改先落到临时文件，成功后原子替换。
+                // 直接写 OutputPath 时 AddSection/ProcessTLS/Save 任一失败都会
+                // 留下半成品 .enibox。
+                tempOutputPath = config.OutputPath + ".tmp";
+                var peError = ApplyPeModifications(config.SourceExePath, tempOutputPath, sectionData);
                 if (peError != null)
                 {
                     var err = peError.Value;
                     return new PackResult { IsSuccess = false, ErrorMessage = err.ErrorMessage!, ErrorCode = err.ErrorCode };
                 }
+                File.Move(tempOutputPath, config.OutputPath, overwrite: true);
+                tempOutputPath = null;
 
                 // The packed image statically imports EniBox.Loader.dll — the DLL
                 // must exist next to the output or Windows refuses to start the
@@ -116,7 +130,7 @@ namespace EniBox.GUI.Services
             catch (PackException ex)
             {
                 CleanupTempFile(tempOutputPath);
-                return new PackResult { IsSuccess = false, ErrorMessage = string.Format(MessageConstants.PackErrorFormat, ex.ErrorCode, ex.Message) };
+                return new PackResult { IsSuccess = false, ErrorMessage = string.Format(MessageConstants.PackErrorFormat, ex.ErrorCode, ex.Message), ErrorCode = ex.ErrorCode };
             }
             catch (Exception ex)
             {
@@ -144,6 +158,14 @@ namespace EniBox.GUI.Services
             if (string.IsNullOrWhiteSpace(config.OutputPath))
                 return MessageConstants.OutputNotSpecified;
 
+            // 输出与源相同会让 native Save 原地改写用户的原始 EXE——
+            // 资产损毁且不可逆，必须在进入 PE 修改前拒绝。
+            if (string.Equals(
+                    Path.GetFullPath(config.SourceExePath),
+                    Path.GetFullPath(config.OutputPath),
+                    StringComparison.OrdinalIgnoreCase))
+                return MessageConstants.OutputEqualsSource;
+
             try
             {
                 var outputDir = Path.GetDirectoryName(config.OutputPath);
@@ -160,6 +182,12 @@ namespace EniBox.GUI.Services
             {
                 if (!File.Exists(file.SourcePath))
                     return MessageConstants.DependencyNotFound + file.SourcePath;
+
+                // original_size/data_size 是 32 位字段：原始文件超界时压缩后
+                // 仍可能在 4GB 内，但元数据存的是原始大小，封了必坏。
+                var info = new FileInfo(file.SourcePath);
+                if (info.Length > 0xFFFFFFF0L)
+                    return MessageConstants.DependencyExceedsLimit + file.SourcePath;
             }
 
             return null;
@@ -333,7 +361,10 @@ namespace EniBox.GUI.Services
     ///   [208..213]    jmp [rip+0] stub (written by PeTool)
     ///   [214..221]    VA placeholder (written by PeTool as original ep RVA,
     ///                 patched by the Loader's DllMain to ImageBase + ep)
-    ///   [222..279]    reserved zeros
+    ///   [222..271]    reserved zeros
+    ///   [272..275]    config flags (bit0 subprocess injection, bit1 registry
+    ///                 virtualization — see PackConstants.ConfigFlagsOffset)
+    ///   [276..279]    reserved zeros
     ///   [280..283]    original ep rva   (written by PeTool)
     ///   [284..287]    .enibox section rva (written by PeTool)
     ///   [288..291]    vfs_total_size
