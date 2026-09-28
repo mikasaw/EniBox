@@ -80,6 +80,13 @@ static BOOL         g_vreg_initialized = FALSE;
  * 查询/枚举路径保持与既有实现一致的无锁读取。 */
 static CRITICAL_SECTION g_vreg_lock;
 static BOOL         g_vreg_lock_init = FALSE;
+/* 保存互斥：序列化快照→写临时文件→MoveFileEx 原子替换全程串行。
+ * 没有它，同进程两线程并发 SaveSidecar 会共用同一个 pid 临时名
+ * （CREATE_ALWAYS 互相截断），落盘撕裂内容，下次启动 CRC 失败静默
+ * 回退预置值；同时先序列化（旧快照）后拿到写盘权的一方会把后写者
+ * 的新数据覆盖回旧状态。 */
+static CRITICAL_SECTION g_vreg_save_lock;
+static BOOL         g_vreg_save_lock_init = FALSE;
 static wchar_t      g_vreg_sidecar_path[1024] = {0};
 
 /* ---- Helper: Build full key path from HKEY root + subkey ---- */
@@ -162,6 +169,10 @@ int32_t VReg_Initialize(void) {
     if (!g_vreg_lock_init) {
         InitializeCriticalSection(&g_vreg_lock);
         g_vreg_lock_init = TRUE;
+    }
+    if (!g_vreg_save_lock_init) {
+        InitializeCriticalSection(&g_vreg_save_lock);
+        g_vreg_save_lock_init = TRUE;
     }
     if (g_vreg_initialized) return 0;
     memset(g_vreg_keys, 0, sizeof(g_vreg_keys));
@@ -574,9 +585,14 @@ BOOL VReg_LoadSidecar(void) {
 
 BOOL VReg_SaveSidecar(void) {
     if (!g_vreg_sidecar_path[0]) return FALSE;
+    /* 「快照→写盘→原子替换」全程持保存锁：序列化在 g_vreg_lock 内做
+     * 快照后即放锁，若无此锁，同进程并发 SaveSidecar 会交叉截断同一
+     * 临时文件且旧快照可能后落盘覆盖新数据。 */
+    EnterCriticalSection(&g_vreg_save_lock);
     VREG_BUF body = {0};
     if (!VReg_SerializeStore(&body)) {
         free(body.data);
+        LeaveCriticalSection(&g_vreg_save_lock);
         EniBox_DiagLine("vreg save: serialize failed");
         return FALSE;
     }
@@ -584,6 +600,7 @@ BOOL VReg_SaveSidecar(void) {
     uint8_t* file = (uint8_t*)malloc(total);
     if (!file) {
         free(body.data);
+        LeaveCriticalSection(&g_vreg_save_lock);
         return FALSE;
     }
     memcpy(file, VREG_SIDECAR_MAGIC, 8);
@@ -593,11 +610,15 @@ BOOL VReg_SaveSidecar(void) {
     free(body.data);
 
     /* 原子替换：先写进程唯一临时名再 MoveFileEx——并发实例的读者要么看到
-     * 旧完整文件要么看到新完整文件（CRC 兜底不变，torn 写窗口归零） */
+     * 旧完整文件要么看到新完整文件（CRC 兜底不变，torn 写窗口归零）。
+     * 临时名含 pid+tid：保存锁已保证进程内串行，tid 是对异常路径
+     * （如锁外调用者）的纵深防御 */
     wchar_t tmpPath[1040];
-    if (_snwprintf_s(tmpPath, 1040, _TRUNCATE, L"%s.%u.tmp",
-                     g_vreg_sidecar_path, GetCurrentProcessId()) <= 0) {
+    if (_snwprintf_s(tmpPath, 1040, _TRUNCATE, L"%s.%u.%u.tmp",
+                     g_vreg_sidecar_path, GetCurrentProcessId(),
+                     GetCurrentThreadId()) <= 0) {
         free(file);
+        LeaveCriticalSection(&g_vreg_save_lock);
         EniBox_DiagLine("vreg save: tmp path failed");
         return FALSE;
     }
@@ -605,6 +626,7 @@ BOOL VReg_SaveSidecar(void) {
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         free(file);
+        LeaveCriticalSection(&g_vreg_save_lock);
         EniBox_DiagLine("vreg save: open failed");
         return FALSE;
     }
@@ -614,13 +636,17 @@ BOOL VReg_SaveSidecar(void) {
     free(file);
     if (!ok) {
         DeleteFileW(tmpPath);
+        LeaveCriticalSection(&g_vreg_save_lock);
         EniBox_DiagLine("vreg save: write failed");
         return FALSE;
     }
     if (MoveFileExW(tmpPath, g_vreg_sidecar_path,
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        LeaveCriticalSection(&g_vreg_save_lock);
         return TRUE;
+    }
     DeleteFileW(tmpPath);
+    LeaveCriticalSection(&g_vreg_save_lock);
     EniBox_DiagLine("vreg save: replace failed");
     return FALSE;
 }
@@ -809,10 +835,14 @@ static LONG WINAPI Hook_RegQueryValueExW(HKEY hKey, LPCWSTR lpValueName,
         VREG_KEY* key = &g_vreg_keys[vh->key_index];
 
         char narrowName[256];
-        if (lpValueName)
-            WideCharToMultiByte(CP_ACP, 0, lpValueName, -1, narrowName, 256, NULL, NULL);
-        else
+        if (lpValueName) {
+            if (!WideCharToMultiByte(CP_ACP, 0, lpValueName, -1, narrowName, 256, NULL, NULL)) {
+                LeaveCriticalSection(&g_vreg_lock);
+                return ERROR_MORE_DATA; /* 值名超长：转换失败不得留下未初始化窄名 */
+            }
+        } else {
             narrowName[0] = '\0';
+        }
 
         if (key->path[0] == '\0') {
             result = ERROR_KEY_DELETED; /* 已删除键的遗留句柄 */
@@ -905,8 +935,17 @@ static LONG WINAPI Hook_RegEnumValueW(HKEY hKey, DWORD dwIndex, LPWSTR lpValueNa
         } else {
             VREG_VALUE* val = &key->values[dwIndex];
             if (lpValueName && lpcchValueName) {
-                MultiByteToWideChar(CP_ACP, 0, val->name, -1, lpValueName, *lpcchValueName);
-                *lpcchValueName = (DWORD)wcslen(lpValueName);
+                /* 真实 API 语义：缓冲不足时不写入且返回 ERROR_MORE_DATA。
+                 * 转换失败时缓冲内容未定义，绝不能对它 wcslen（野读）。 */
+                int written = MultiByteToWideChar(CP_ACP, 0, val->name, -1,
+                                                  lpValueName, *lpcchValueName);
+                if (written <= 0) {
+                    int needed = MultiByteToWideChar(CP_ACP, 0, val->name, -1, NULL, 0);
+                    *lpcchValueName = needed > 0 ? (DWORD)(needed - 1) : 0;
+                    LeaveCriticalSection(&g_vreg_lock);
+                    return ERROR_MORE_DATA;
+                }
+                *lpcchValueName = (DWORD)(written - 1);
             }
             if (lpType) *lpType = val->type;
             if (lpcbData) {
@@ -1002,10 +1041,12 @@ static LONG WINAPI Hook_RegSetValueExW(HKEY hKey, LPCWSTR lpValueName,
     VREG_HANDLE* vh = VReg_GetHandle(hKey);
     if (vh && vh->is_virtual) {
         char narrowName[256];
-        if (lpValueName)
-            WideCharToMultiByte(CP_ACP, 0, lpValueName, -1, narrowName, 256, NULL, NULL);
-        else
+        if (lpValueName) {
+            if (!WideCharToMultiByte(CP_ACP, 0, lpValueName, -1, narrowName, 256, NULL, NULL))
+                return ERROR_MORE_DATA; /* 值名超长：不留未初始化窄名给 strcmp */
+        } else {
             narrowName[0] = '\0';
+        }
         /* Delegate to A version logic */
         return Hook_RegSetValueExA(hKey, narrowName, Reserved, dwType, lpData, cbData);
     }
@@ -1057,10 +1098,12 @@ static LONG WINAPI Hook_RegDeleteValueW(HKEY hKey, LPCWSTR lpValueName)
     VREG_HANDLE* vh = VReg_GetHandle(hKey);
     if (vh && vh->is_virtual) {
         char narrowName[256];
-        if (lpValueName)
-            WideCharToMultiByte(CP_ACP, 0, lpValueName, -1, narrowName, 256, NULL, NULL);
-        else
+        if (lpValueName) {
+            if (!WideCharToMultiByte(CP_ACP, 0, lpValueName, -1, narrowName, 256, NULL, NULL))
+                return ERROR_MORE_DATA;
+        } else {
             narrowName[0] = '\0';
+        }
         return Hook_RegDeleteValueA(hKey, narrowName);
     }
     return g_orig_RegDeleteValueW(hKey, lpValueName);
